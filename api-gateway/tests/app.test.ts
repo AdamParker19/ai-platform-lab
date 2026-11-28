@@ -60,3 +60,25 @@ test("gateway validates inputs and handles inference outcomes", async t => {
     if (upstream.listening) await close(upstream);
   }
 });
+
+test("gateway recovers from a transient HTTP failure using the original request ID", async () => {
+  const ids: (string | string[] | undefined)[] = [];
+  const prediction = { prediction: "positive", confidence: 0.8, modelVersion: "test-v2" };
+  const upstream = createServer((req, res) => {
+    ids.push(req.headers["x-request-id"]);
+    if (ids.length === 1) res.writeHead(503).end();
+    else res.end(JSON.stringify(prediction));
+  }).listen(0, "127.0.0.1");
+  const gateway = createApp({ inferenceUrl: await address(upstream), timeoutMs: 3000 }).listen(0, "127.0.0.1");
+  try {
+    const response = await fetch(`${await address(gateway)}/api/analyze`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "great" }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), prediction);
+    assert.deepEqual(ids, Array(2).fill(response.headers.get("x-request-id")));
+  } finally {
+    await close(gateway);
+    await close(upstream);
+  }
+});

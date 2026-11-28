@@ -67,7 +67,11 @@ npm run build
 npm test
 ```
 
-Gateway behavior: invalid input → 400; oversized JSON body → 413; inference failure/unavailable/invalid response → 502; inference deadline exceeded → 504. The default deadline is 3 seconds. A gateway timeout stops waiting; it does not guarantee cancellation of work already running inside the Python service. There are no automatic retries.
+The gateway returns 400 for invalid input, 413 for an oversized JSON body, 502 for an upstream failure or invalid prediction, and 504 for an inference timeout.
+
+`/api/analyze` allows five active provider calls per gateway process. Each call gets up to one second. The overall deadline (`INFERENCE_TIMEOUT_MS`, default 3000 ms) includes queueing, inference, and backoff. The gateway makes at most three attempts, with delays of 200 ms and 400 ms when time permits. It retries attempt timeouts, selected network failures, and HTTP 408, 429, 502, 503, or 504. Authorization errors and malformed predictions fail immediately. Each attempt carries the original request ID.
+
+A caller disconnect cancels queued work, backoff, and the active HTTP request. Python may still finish a prediction it has already started.
 
 `/health` is a local process/liveness check; gateway health does not assert downstream availability. Inference startup finishes loading its model before serving traffic.
 
