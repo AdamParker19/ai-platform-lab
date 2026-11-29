@@ -5,6 +5,9 @@ import { performance } from "node:perf_hooks";
 import { Extractor, ExtractionValidationError } from "./extraction/extractor.js";
 import { OllamaExtractionProvider, type ExtractionProvider } from "./extraction/provider.js";
 
+import { ResilientInferenceClient } from "./inference/client.js";
+import { HttpInferenceProvider, InferenceError } from "./inference/provider.js";
+
 import { JobStore, JobConflict, JobCapacity } from "./jobs/store.js";
 
 export type GatewayConfig = {
@@ -16,17 +19,11 @@ export type GatewayConfig = {
   maxDocumentLength?: number;
 };
 
-function validPrediction(value: unknown): boolean {
-  if (!value || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  return (v.prediction === "positive" || v.prediction === "negative") &&
-    typeof v.confidence === "number" && Number.isFinite(v.confidence) &&
-    v.confidence >= 0 && v.confidence <= 1 &&
-    typeof v.modelVersion === "string" && v.modelVersion.length > 0;
-}
-
 export function createApp(config: GatewayConfig) {
   const app = express();
+  const inference = new ResilientInferenceClient(new HttpInferenceProvider(config.inferenceUrl), {
+    totalDeadlineMs: config.timeoutMs,
+  });
   const llmTimeoutMs = config.llmTimeoutMs ?? 30000;
   const maxDocLength = config.maxDocumentLength ?? 10000;
   const extractionProvider = config.extractionProvider ?? new OllamaExtractionProvider();
@@ -54,27 +51,20 @@ export function createApp(config: GatewayConfig) {
       res.status(400).json({ error: "text must contain 1–5000 characters; no extra fields allowed" });
       return;
     }
-    const signal = AbortSignal.timeout(config.timeoutMs);
+    const controller = new AbortController();
+    const disconnected = () => controller.abort();
+    res.once("close", disconnected);
     try {
-      const upstream = await fetch(new URL("/predict", config.inferenceUrl), {
-        method: "POST", headers: { "content-type": "application/json", "x-request-id": res.locals.requestId },
-        body: JSON.stringify({ text: body.text.trim() }), signal,
-      });
-      if (!upstream.ok) {
-        await upstream.body?.cancel();
-        res.status(502).json({ error: "Inference service failed" });
-        return;
-      }
-      const prediction: unknown = await upstream.json();
-      if (!validPrediction(prediction)) {
-        res.status(502).json({ error: "Invalid inference response" });
-        return;
-      }
-      res.json(prediction);
-    } catch {
-      res.status(signal.aborted ? 504 : 502).json({
-        error: signal.aborted ? "Inference timed out" : "Inference service unavailable",
-      });
+      const prediction = await inference.invoke({
+        requestId: res.locals.requestId, document: body.text.trim(),
+      }, controller.signal);
+      if (!res.destroyed) res.json(prediction);
+    } catch (error) {
+      if (res.destroyed) return;
+      const status = error instanceof InferenceError && error.kind === "timeout" ? 504 : 502;
+      res.status(status).json({ error: error instanceof InferenceError ? error.message : "Inference service unavailable" });
+    } finally {
+      res.off("close", disconnected);
     }
   });
   app.post("/api/extraction-jobs", (req, res) => {
